@@ -1,0 +1,9 @@
+{
+  "name": "agent-notify",
+  "version": "0.1.0",
+  "description": "Local + ntfy notifications for Claude Code: hooks fire on Notification/Stop with the real prompt / last-assistant snippet, a notify-me skill triggers on 'avísame cuando termines', and a /notify slash command sends ad-hoc pings.",
+  "author": {
+    "name": "Datamart"
+  },
+  "license": "MIT"
+}

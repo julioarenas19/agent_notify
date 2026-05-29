@@ -1,0 +1,29 @@
+# Personal/IDE config
+.claude/
+.idea/
+.vscode/
+.DS_Store
+
+# Python virtualenvs and caches
+.venv/
+.venv_window/
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+
+# Local user state for agent-notify (never commit personal config)
+.agent-notify/
+config.env
+
+# Editor swap files
+*.swp
+*.swo
+*~
+
+# OS junk
+Thumbs.db

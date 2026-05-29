@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# agent-notify: minimal local notification dispatcher for CLI/agentic tools.
+# Supports macOS local notifications (terminal-notifier or osascript) and
+# optional remote push via ntfy.sh.
+
+set -u
+
+VERSION="0.1.0"
+CONFIG_DIR="${HOME}/.agent-notify"
+CONFIG_FILE="${CONFIG_DIR}/config.env"
+MAX_MESSAGE_LEN=500
+
+# ----- Defaults -----------------------------------------------------------
+# Honor any value already exported into the environment; config.env (sourced
+# later in load_config) takes precedence over both.
+: "${AGENT_NOTIFY_MACOS:=true}"
+: "${AGENT_NOTIFY_NTFY:=false}"
+: "${AGENT_NOTIFY_NTFY_TOPIC:=}"
+: "${AGENT_NOTIFY_NTFY_SERVER:=https://ntfy.sh}"
+: "${AGENT_NOTIFY_SOUND:=true}"
+: "${AGENT_NOTIFY_DEBUG:=false}"
+
+# ----- Helpers ------------------------------------------------------------
+print_help() {
+    cat <<'EOF'
+agent-notify - minimal local notification dispatcher for CLI/agentic tools.
+
+USAGE:
+    agent-notify <event> [options]
+
+EVENTS:
+    done         The task finished.
+    attention    The agent needs user input.
+    error        Something failed.
+    info         Generic informational notification.
+
+OPTIONS:
+    --tool       Source tool name (e.g. claude-code, cursor, codex).
+    --project    Project or repo name.
+    --message    Notification body. Truncated at 500 characters.
+    --title      Optional title. Auto-generated when omitted.
+    --dry-run    Print what would be sent. Does not deliver anything.
+    -h, --help   Show this help and exit.
+    -v, --version Show version and exit.
+
+EXAMPLES:
+    agent-notify info --message "Hello from my agent"
+    agent-notify done --tool claude-code --project dm-kaido --message "Done"
+    agent-notify attention --tool claude-code --project api --message "Need input"
+    agent-notify error --tool cursor --project api --message "Tests failed"
+    agent-notify done --message "preview only" --dry-run
+
+CONFIG:
+    Configuration is loaded from: ~/.agent-notify/config.env
+    See config.example.env in the repo for the full list of keys.
+EOF
+}
+
+debug_log() {
+    if [ "${AGENT_NOTIFY_DEBUG}" = "true" ]; then
+        printf '[agent-notify][debug] %s\n' "$*" >&2
+    fi
+}
+
+warn() {
+    printf '[agent-notify][warn] %s\n' "$*" >&2
+}
+
+err() {
+    printf '[agent-notify][error] %s\n' "$*" >&2
+}
+
+# Load configuration file if present. The file is sourced inside this shell,
+# so it must only contain KEY=VALUE pairs (no executable code expected).
+load_config() {
+    if [ -f "${CONFIG_FILE}" ]; then
+        # shellcheck disable=SC1090
+        . "${CONFIG_FILE}"
+        debug_log "Loaded config from ${CONFIG_FILE}"
+    else
+        debug_log "No config file at ${CONFIG_FILE}, using defaults"
+    fi
+}
+
+# Truncate a string to MAX_MESSAGE_LEN characters. Appends "..." when cut.
+truncate_text() {
+    local input="$1"
+    local len=${#input}
+    if [ "${len}" -gt "${MAX_MESSAGE_LEN}" ]; then
+        printf '%s...' "${input:0:${MAX_MESSAGE_LEN}}"
+    else
+        printf '%s' "${input}"
+    fi
+}
+
+# Escape a string for safe inclusion inside an AppleScript double-quoted
+# literal. Replaces backslash and double-quote characters.
+escape_osascript() {
+    local input="$1"
+    # Order matters: escape backslashes first, then double quotes.
+    input="${input//\\/\\\\}"
+    input="${input//\"/\\\"}"
+    printf '%s' "${input}"
+}
+
+# Map event name to a human-readable label.
+event_label() {
+    case "$1" in
+        done)      printf 'Terminó' ;;
+        attention) printf 'Atención requerida' ;;
+        error)     printf 'Error' ;;
+        info)      printf 'Info' ;;
+        *)         printf '%s' "$1" ;;
+    esac
+}
+
+# Map event name to a default message used when --message is not provided.
+default_message_for() {
+    case "$1" in
+        done)      printf 'La tarea terminó.' ;;
+        attention) printf 'El agente necesita tu atención.' ;;
+        error)     printf 'Ocurrió un error en la ejecución.' ;;
+        info)      printf 'Nueva notificación del agente.' ;;
+        *)         printf 'Notificación.' ;;
+    esac
+}
+
+# Map event name to an ntfy tag.
+event_tag() {
+    case "$1" in
+        done)      printf 'white_check_mark' ;;
+        attention) printf 'warning' ;;
+        error)     printf 'x' ;;
+        info)      printf 'information_source' ;;
+        *)         printf 'bell' ;;
+    esac
+}
+
+# Build the default title given event, tool, project.
+build_default_title() {
+    local event="$1"
+    local tool="$2"
+    local project="$3"
+    local label
+    label="$(event_label "${event}")"
+
+    if [ -n "${tool}" ] && [ -n "${project}" ]; then
+        printf '[%s/%s] %s' "${tool}" "${project}" "${label}"
+    elif [ -n "${tool}" ]; then
+        printf '[%s] %s' "${tool}" "${label}"
+    else
+        printf '[agent-notify] %s' "${label}"
+    fi
+}
+
+is_valid_event() {
+    case "$1" in
+        done|attention|error|info) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ----- Channels -----------------------------------------------------------
+send_macos() {
+    local title="$1"
+    local message="$2"
+
+    if [ "${AGENT_NOTIFY_MACOS}" != "true" ]; then
+        debug_log "macOS channel disabled"
+        return 0
+    fi
+
+    if [ "$(uname -s)" != "Darwin" ]; then
+        debug_log "Not macOS, skipping local notification"
+        return 0
+    fi
+
+    if command -v terminal-notifier >/dev/null 2>&1; then
+        debug_log "Using terminal-notifier"
+        local args=(-title "${title}" -message "${message}")
+        if [ "${AGENT_NOTIFY_SOUND}" = "true" ]; then
+            args+=(-sound default)
+        fi
+        terminal-notifier "${args[@]}" >/dev/null 2>&1 || \
+            warn "terminal-notifier failed"
+        return 0
+    fi
+
+    if command -v osascript >/dev/null 2>&1; then
+        debug_log "Using osascript fallback"
+        local esc_title esc_message script
+        esc_title="$(escape_osascript "${title}")"
+        esc_message="$(escape_osascript "${message}")"
+        if [ "${AGENT_NOTIFY_SOUND}" = "true" ]; then
+            script="display notification \"${esc_message}\" with title \"${esc_title}\" sound name \"default\""
+        else
+            script="display notification \"${esc_message}\" with title \"${esc_title}\""
+        fi
+        osascript -e "${script}" >/dev/null 2>&1 || \
+            warn "osascript failed"
+        return 0
+    fi
+
+    warn "No local notifier available (terminal-notifier or osascript)"
+}
+
+send_ntfy() {
+    local title="$1"
+    local message="$2"
+    local tag="$3"
+
+    if [ "${AGENT_NOTIFY_NTFY}" != "true" ]; then
+        debug_log "ntfy channel disabled"
+        return 0
+    fi
+
+    if ! command -v curl >/dev/null 2>&1; then
+        warn "ntfy enabled but curl is not installed"
+        return 0
+    fi
+
+    if [ -z "${AGENT_NOTIFY_NTFY_TOPIC}" ]; then
+        warn "ntfy enabled but AGENT_NOTIFY_NTFY_TOPIC is empty"
+        return 0
+    fi
+
+    if [ -z "${AGENT_NOTIFY_NTFY_SERVER}" ]; then
+        warn "ntfy enabled but AGENT_NOTIFY_NTFY_SERVER is empty"
+        return 0
+    fi
+
+    local url="${AGENT_NOTIFY_NTFY_SERVER%/}/${AGENT_NOTIFY_NTFY_TOPIC}"
+    debug_log "Posting to ntfy: ${url}"
+
+    if ! curl -sS --max-time 10 \
+        -H "Title: ${title}" \
+        -H "Tags: ${tag}" \
+        -d "${message}" \
+        "${url}" >/dev/null 2>&1; then
+        warn "ntfy delivery failed"
+    fi
+}
+
+# ----- Main ---------------------------------------------------------------
+main() {
+    if [ $# -eq 0 ]; then
+        print_help
+        exit 0
+    fi
+
+    case "$1" in
+        -h|--help)    print_help; exit 0 ;;
+        -v|--version) printf 'agent-notify %s\n' "${VERSION}"; exit 0 ;;
+    esac
+
+    local event="$1"
+    shift
+
+    if ! is_valid_event "${event}"; then
+        err "Invalid event: '${event}'"
+        err "Valid events: done, attention, error, info"
+        err "Run: agent-notify --help"
+        exit 1
+    fi
+
+    local tool="" project="" message="" title="" dry_run="false"
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --tool)
+                [ $# -ge 2 ] || { err "--tool requires a value"; exit 1; }
+                tool="$2"; shift 2 ;;
+            --project)
+                [ $# -ge 2 ] || { err "--project requires a value"; exit 1; }
+                project="$2"; shift 2 ;;
+            --message)
+                [ $# -ge 2 ] || { err "--message requires a value"; exit 1; }
+                message="$2"; shift 2 ;;
+            --title)
+                [ $# -ge 2 ] || { err "--title requires a value"; exit 1; }
+                title="$2"; shift 2 ;;
+            --dry-run)
+                dry_run="true"; shift ;;
+            -h|--help)
+                print_help; exit 0 ;;
+            *)
+                err "Unknown option: '$1'"
+                err "Run: agent-notify --help"
+                exit 1 ;;
+        esac
+    done
+
+    load_config
+
+    if [ -z "${message}" ]; then
+        message="$(default_message_for "${event}")"
+    fi
+    message="$(truncate_text "${message}")"
+
+    if [ -z "${title}" ]; then
+        title="$(build_default_title "${event}" "${tool}" "${project}")"
+    fi
+    title="$(truncate_text "${title}")"
+
+    local tag
+    tag="$(event_tag "${event}")"
+
+    if [ "${dry_run}" = "true" ]; then
+        cat <<EOF
+[agent-notify][dry-run]
+  event   : ${event}
+  tool    : ${tool}
+  project : ${project}
+  title   : ${title}
+  message : ${message}
+  tag     : ${tag}
+  macos   : ${AGENT_NOTIFY_MACOS}
+  ntfy    : ${AGENT_NOTIFY_NTFY}
+  server  : ${AGENT_NOTIFY_NTFY_SERVER}
+  topic   : $( [ -n "${AGENT_NOTIFY_NTFY_TOPIC}" ] && echo "(set)" || echo "(empty)" )
+EOF
+        exit 0
+    fi
+
+    send_macos "${title}" "${message}"
+    send_ntfy  "${title}" "${message}" "${tag}"
+
+    exit 0
+}
+
+main "$@"

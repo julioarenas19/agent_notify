@@ -1,0 +1,27 @@
+{
+  "description": "Wire Claude Code lifecycle events to agent-notify-claude-hook. The wrapper reads the JSON Claude sends on stdin and extracts the real prompt text for Notification events, and the last assistant message snippet from the transcript for Stop events. The plugin's bin/ directory is on the Bash tool's PATH automatically while the plugin is enabled.",
+  "hooks": {
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-notify-claude-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-notify-claude-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

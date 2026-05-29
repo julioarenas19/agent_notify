@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Claude Code hook wrapper.
+# Reads the JSON payload Claude Code sends on stdin, extracts the actual
+# event message (and last assistant text for Stop events), and calls
+# agent-notify with rich context.
+#
+# Usage in ~/.claude/settings*.json:
+#
+#   "hooks": {
+#     "Notification": [{
+#       "matcher": "",
+#       "hooks": [{ "type": "command", "command": "agent-notify-claude-hook" }]
+#     }]
+#   }
+#
+# Requires: agent-notify and python3 on PATH.
+
+set -u
+
+PROJECT="$(basename "$PWD")"
+PAYLOAD="$(cat)"
+MAX_MSG=300
+
+# Extract a top-level string field from the JSON payload using python3.
+extract() {
+    local field="$1"
+    python3 - "$field" <<'PY' "$PAYLOAD"
+import json, sys
+field = sys.argv[1]
+data = sys.argv[2] if len(sys.argv) > 2 else ""
+try:
+    obj = json.loads(data)
+    val = obj.get(field, "")
+    if val is None:
+        val = ""
+    if isinstance(val, (dict, list)):
+        val = json.dumps(val, ensure_ascii=False)
+    sys.stdout.write(str(val))
+except Exception:
+    pass
+PY
+}
+
+# Read the last assistant text message from a Claude Code transcript JSONL.
+# Best-effort: returns empty string if anything goes wrong.
+last_assistant_text() {
+    local transcript="$1"
+    [ -n "${transcript}" ] && [ -f "${transcript}" ] || return 0
+    python3 - "${transcript}" "${MAX_MSG}" <<'PY'
+import json, sys
+path = sys.argv[1]
+limit = int(sys.argv[2])
+text = ""
+try:
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        # Claude Code transcripts wrap the model message under "message".
+        msg = entry.get("message", entry)
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content", "")
+        chunks = []
+        if isinstance(content, str):
+            chunks.append(content)
+        elif isinstance(content, list):
+            for c in content:
+                if isinstance(c, dict) and c.get("type") == "text":
+                    chunks.append(c.get("text", ""))
+                elif isinstance(c, str):
+                    chunks.append(c)
+        text = " ".join(s.strip() for s in chunks if s and s.strip())
+        if text:
+            break
+except Exception:
+    text = ""
+# collapse whitespace and truncate
+text = " ".join(text.split())
+if len(text) > limit:
+    text = text[:limit].rstrip() + "..."
+sys.stdout.write(text)
+PY
+}
+
+EVENT_NAME="$(extract hook_event_name)"
+HOOK_MSG="$(extract message)"
+TRANSCRIPT="$(extract transcript_path)"
+
+case "${EVENT_NAME}" in
+    Notification)
+        # Claude Code puts the real prompt text in `message`.
+        MSG="${HOOK_MSG:-Claude Code necesita tu atención}"
+        agent-notify attention \
+            --tool claude-code \
+            --project "${PROJECT}" \
+            --message "[${PROJECT}] ${MSG}"
+        ;;
+    Stop|SubagentStop)
+        # Stop has no `message` field; pull a snippet of the last assistant text.
+        SNIPPET="$(last_assistant_text "${TRANSCRIPT}")"
+        if [ -n "${SNIPPET}" ]; then
+            MSG="${SNIPPET}"
+        else
+            MSG="Claude Code terminó"
+        fi
+        agent-notify done \
+            --tool claude-code \
+            --project "${PROJECT}" \
+            --message "[${PROJECT}] ${MSG}"
+        ;;
+    *)
+        # Unknown / unhandled event: best-effort info notification.
+        MSG="${HOOK_MSG:-${EVENT_NAME:-evento}}"
+        agent-notify info \
+            --tool claude-code \
+            --project "${PROJECT}" \
+            --message "[${PROJECT}] ${MSG}"
+        ;;
+esac

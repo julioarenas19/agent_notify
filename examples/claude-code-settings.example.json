@@ -1,0 +1,27 @@
+{
+  "_comment": "Example Claude Code hooks. Merge into ~/.claude/settings.json — do NOT overwrite your existing settings. Both events route to agent-notify-claude-hook, which reads the JSON payload Claude Code sends on stdin and extracts: (a) the real prompt text for Notification events, (b) the last assistant message snippet from the transcript for Stop events. Note: Stop fires at the end of every Claude turn, not only on real task completion, so it can be noisy in multi-turn sessions — drop the Stop block if you only want notifications when Claude actually asks for your attention.",
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-notify-claude-hook"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-notify-claude-hook"
+          }
+        ]
+      }
+    ]
+  }
+}
